@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+# vokoscreen-launch — start vokoscreenNG only once PipeWire's audio sources are up.
+#
+# vokoscreenNG stores audio device selections by list position
+# (checkboxAudioDevice-NN), not by device name. Launched before PipeWire is
+# ready (e.g. by XFCE session restore right after boot) it sees only
+# "Dummy Output", the real devices hotplug in a different order, and on close
+# it saves every box as false. The next recording is then video only.
+#
+# This waits until the source list is non-dummy and has stopped changing, so
+# the startup enumeration order matches the saved positions. It then warns
+# if the saved config has no audio device ticked.
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+usage: vokoscreen-launch [vokoscreenNG args...]
+
+Waits for PipeWire audio sources to settle, warns if no audio device is
+selected in vokoscreenNG's config, then execs vokoscreenNG with any args.
+
+Environment variables:
+  VOKO_WAIT     Max seconds to wait for audio sources (default: 30)
+  VOKO_SETTLE   Seconds the source list must stay unchanged (default: 2)
+EOF
+    exit 0
+fi
+
+VOKO_WAIT="${VOKO_WAIT:-30}"
+VOKO_SETTLE="${VOKO_SETTLE:-2}"
+INI="$HOME/.config/vokoscreenNG/vokoscreenNG.ini"
+
+warn() {
+    echo "vokoscreen-launch: $1" >&2
+    notify-send -u critical -a vokoscreenNG "vokoscreenNG audio" "$1" 2>/dev/null || true
+}
+
+# Real sources only: auto_null is PipeWire's placeholder before devices load.
+list_sources() {
+    pactl list short sources 2>/dev/null | cut -f2 | grep -v '^auto_null' || true
+}
+
+# Poll in half-second steps; "settled" means the same non-empty list for VOKO_SETTLE seconds.
+polls_max=$(( VOKO_WAIT * 2 ))
+settle_needed=$(( VOKO_SETTLE * 2 ))
+prev=""
+stable=0
+ready=0
+for (( i = 0; i < polls_max; i++ )); do
+    cur="$(list_sources)"
+    if [[ -n "$cur" && "$cur" == "$prev" ]]; then
+        stable=$(( stable + 1 ))
+        if (( stable >= settle_needed )); then
+            ready=1
+            break
+        fi
+    else
+        stable=0
+    fi
+    prev="$cur"
+    sleep 0.5
+done
+
+if (( ! ready )); then
+    warn "Audio sources did not settle within ${VOKO_WAIT}s. Device positions may be wrong: check the Audio tab before recording."
+fi
+
+if [[ -f "$INI" ]] && ! grep -Eq '^checkboxAudioDevice-[0-9]+=true' "$INI"; then
+    warn "No audio device is selected. Recordings will be video only: tick your devices in the Audio tab."
+fi
+
+exec vokoscreenNG "$@"
