@@ -84,7 +84,7 @@ for f in "$WHISPER_MODEL" "$VAD_MODEL" "$SEG_MODEL" "$EMB_MODEL"; do
     [[ -f "$f" ]] || { echo "error: missing model: $f" >&2; exit 1; }
 done
 
-for cmd in ffmpeg whisper-cli sherpa-onnx-offline-speaker-diarization awk; do
+for cmd in ffmpeg ffprobe whisper-cli sherpa-onnx-offline-speaker-diarization awk; do
     command -v "$cmd" >/dev/null || { echo "error: $cmd not on PATH" >&2; exit 1; }
 done
 
@@ -103,6 +103,20 @@ if ! probe="$(sherpa-onnx-offline-speaker-diarization --help 2>&1)"; then
             exit 1
             ;;
     esac
+fi
+
+# A recorder with no audio device selected writes a video-only file. Without
+# this check, ffmpeg in step 1 dies with "Output file does not contain any stream".
+if ! audio_streams="$(ffprobe -v error -select_streams a -show_entries stream=index \
+        -of csv=p=0 "$INPUT" 2>&1)"; then
+    echo "error: ffprobe could not read $INPUT:" >&2
+    echo "  ${audio_streams%%$'\n'*}" >&2
+    exit 1
+fi
+if [[ -z "$audio_streams" ]]; then
+    echo "error: $INPUT has no audio stream (video only)." >&2
+    echo "hint: the recorder had no audio device selected; nothing to transcribe." >&2
+    exit 1
 fi
 
 # Build the clustering arg: forced count vs. threshold-driven auto-count.
