@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Joplin
+# Private XDG_CACHE_HOME: the AppImage bundles an older Fontconfig that chokes on the
+# system's cache-12 files (via cache-9..11 compat symlinks) and finds no fonts, so the
+# window stays white. Its own cache dir lets it build caches in its own format.
+Exec=env DESKTOPINTEGRATION=0 APPIMAGELAUNCHER_DISABLE=1 XDG_CACHE_HOME=/home/overflow/.cache/joplin-appimage /usr/bin/joplin-desktop %U
+Terminal=false
+Type=Application
+Icon=joplin
+StartupWMClass=appimagekit-joplin
+MimeType=x-scheme-handler/joplin;
+Comment=Joplin for Desktop
+Categories=Office;

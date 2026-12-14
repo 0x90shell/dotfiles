@@ -5,7 +5,8 @@ set -euo pipefail
 
 APP_NAME="Joplin"
 APP_CLASS_RE="joplin"
-LAUNCH_CMD="joplin-desktop"
+# Private font cache: the AppImage's bundled Fontconfig cannot read the system cache-12 files.
+LAUNCH_CMD=(env XDG_CACHE_HOME="$HOME/.cache/joplin-appimage" joplin-desktop)
 
 if [[ "${XDG_SESSION_TYPE:-x11}" != "x11" ]]; then
   echo "${APP_NAME} puller requires X11. Wayland is not supported by wmctrl/xdotool."
@@ -82,7 +83,7 @@ main() {
   fi
 
   echo "${APP_NAME} is not running. Starting..."
-  nohup $LAUNCH_CMD &>/dev/null &
+  nohup "${LAUNCH_CMD[@]}" &>/dev/null &
 
   # Wait for window to appear, then place it
   for i in {1..30}; do

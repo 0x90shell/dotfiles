@@ -15,6 +15,19 @@ cwd=$("$jq" -r '.cwd // ""' <<<"$payload")
 cd "$cwd" 2>/dev/null || exit 0
 "$git" rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 
+# Record the tree as it was when the session began, for stop-tests-must-pass.sh.
+# Resume and compact re-fire SessionStart with the same session_id, so never
+# overwrite: that would forget edits made earlier in the session.
+# shellcheck source-path=SCRIPTDIR source=lib/tree-fingerprint.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/tree-fingerprint.sh"
+session=$("$jq" -r '.session_id // ""' <<<"$payload")
+if [[ -n $session ]]; then
+    fpfile=$(tree_fingerprint_file "$session" "$cwd")
+    if [[ ! -f $fpfile ]] && mkdir -p "${fpfile%/*}" 2>/dev/null; then
+        tree_fingerprint "$cwd" >"$fpfile" 2>/dev/null || true
+    fi
+fi
+
 branch=$("$git" symbolic-ref --short HEAD 2>/dev/null || echo "detached")
 dirty=$("$git" status --porcelain 2>/dev/null | wc -l)
 recent=$("$git" log --oneline -5 2>/dev/null)

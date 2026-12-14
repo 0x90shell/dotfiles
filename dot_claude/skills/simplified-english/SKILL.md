@@ -50,6 +50,29 @@ Report the before and after numbers. If word count did not fall and em dashes di
 not reach zero, the pass did not do anything and you should say so rather than
 claim success.
 
+## Any format, not only text
+
+These rules apply to every document you produce: .md, .txt, .html, .docx, .pptx
+and .pdf. A .docx or .pdf is a ZIP or binary, so `grep FILE` reads nothing.
+
+- EXTRACT text before counting: `pdftotext -layout FILE.pdf -` for PDF, and
+  `unzip -p FILE.docx word/document.xml | sed 's/<[^>]*>//g'` for docx.
+- RUN `~/.claude/hooks/check-slop.sh FILE...` on the final files. Exit 0 is
+  clean. Exit 2 prints the findings. It reads every format listed above.
+- FIX the source that generates the file (template, script, builder), then
+  regenerate. A fix made only in the output is lost on the next build.
+
+## Genre exceptions
+
+Some document types have conventions that win over the sentence rules. Keep the
+banned-word, em dash and semicolon rules everywhere. Relax only these:
+
+- **Resume or CV.** Bullets are verb-first fragments with no subject. Keep a
+  keyword the target job posting uses even when the substitution table says
+  otherwise (for example "identify"), because applicant tracking systems match
+  the posting's exact words. Word count need not fall.
+- **Legal or quoted text.** Do not touch it, as above.
+
 ## Scope discipline
 
 Shortening is not the goal; clarity is. A document that loses a necessary caveat,

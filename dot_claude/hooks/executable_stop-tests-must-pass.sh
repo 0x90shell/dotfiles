@@ -26,6 +26,20 @@ cmd=$(grep -vE '^\s*(#|$)' "$conf" | head -1)
 
 [[ ${CLAUDE_GUARD_OFF:-} == 1 ]] && exit 0
 
+# Skip when this session has not changed the repo: a red suite it never touched
+# is not its failure, and blocking just drags unrelated work into the repo.
+# session-context.sh wrote the start fingerprint. No file (non-git project, or a
+# session that predates it) means run as before.
+# shellcheck source-path=SCRIPTDIR source=lib/tree-fingerprint.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/tree-fingerprint.sh"
+session=$("$jq" -r '.session_id // ""' <<<"$payload")
+if [[ -n $session ]]; then
+    fpfile=$(tree_fingerprint_file "$session" "$cwd")
+    if [[ -s $fpfile && $(<"$fpfile") == "$(tree_fingerprint "$cwd")" ]]; then
+        exit 0
+    fi
+fi
+
 timeout_s=${CLAUDE_TEST_TIMEOUT:-120}
 out=$(cd "$cwd" && timeout "$timeout_s" bash -c "$cmd" 2>&1)
 rc=$?
