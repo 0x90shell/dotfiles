@@ -260,7 +260,7 @@ run_rsync() {
 
 # List what a --delete sync would remove from the destination.
 #
-# ADVISORY ONLY. The actual enforcement is --max-delete=0 on the real sync (see
+# ADVISORY ONLY. The actual enforcement is --max-delete on the real sync (see
 # mode_initialize): rsync itself refuses to delete anything and exits 25. That
 # is what makes this fail closed. Parsing rsync's output to decide whether to
 # proceed would fail open on a format change, an older rsync, or a transient
@@ -295,14 +295,29 @@ preview_deletions() {
     # Capture the status: inside a process substitution it is unobservable and
     # mapfile would report success over a failed rsync.
     # -8 keeps non-ASCII names readable rather than escaped as \#012.
-    out=$(rsync -an -8 --delete --itemize-changes "$src" "$dst" 2>&1) || rc=$?
+    # cleanup_temp_files only runs at the end of a SUCCESSFUL run, so a run that
+    # died after the sync leaves media/ and gamelist.* behind. Those are this
+    # script's own artifacts and are not on the NAS, so counting them would make
+    # the next run abort on thousands of false positives and push the user
+    # straight to --force-delete, which is the opposite of the intent. The real
+    # sync's own --max-delete still covers them.
+    out=$(rsync -an -8 --delete --itemize-changes \
+            --exclude='/media/' --exclude='/gamelist.xml' --exclude='/gamelist-nas.xml' \
+            "$src" "$dst" 2>&1) || rc=$?
     if (( rc != 0 )); then
         {
             printf 'Could not preview deletions: rsync exited %d\n' "$rc"
-            printf 'Continuing, because --max-delete=0 will refuse any deletion anyway,\n'
-            printf 'but you will get rsync error 25 rather than a file list.\n'
             printf '%s\n' "$out" | tail -5
         } >&2
+        if [[ "$FORCE_DELETE" == true ]]; then
+            # --force-delete removes the --max-delete backstop, so a failed
+            # preview here means nothing is checking at all. Deleting blind is
+            # the one thing this guard exists to prevent.
+            printf 'Refusing to --force-delete without a working preview.\n' >&2
+            return 1
+        fi
+        printf 'Continuing: --max-delete will still refuse any deletion, but you\n' >&2
+        printf 'will get rsync error 25 instead of a file list.\n' >&2
         return 0
     fi
 
@@ -317,7 +332,7 @@ preview_deletions() {
     # its whole subtree.
     dirs=0
     for (( i = 0; i < count; i++ )); do
-        [[ "${doomed[i]}" == */ ]] && (( dirs++ ))
+        [[ "${doomed[i]}" == */ ]] && dirs=$(( dirs + 1 ))
     done
     files=$(( count - dirs ))
 
@@ -367,15 +382,15 @@ preview_deletions() {
 # the progress line under thousands of paths.
 sync_with_progress() {
     if [[ "$VERBOSE" == true ]]; then
-        run_rsync -avzh --info=progress2 "$@"
-        return $?
+        run_rsync -avzh --info=progress2 "$@" || return $?
+        return 0
     fi
 
     # Output is being captured, not watched. Redrawing is pointless there, and
     # the truncation below would only corrupt the log.
     if [[ ! -t 1 ]] || ! command -v stdbuf >/dev/null 2>&1; then
-        run_rsync -azh --info=progress2 "$@"
-        return $?
+        run_rsync -azh --info=progress2 "$@" || return $?
+        return 0
     fi
 
     # Keep each redraw just inside the terminal. rsync's progress2 line reaches
@@ -388,9 +403,21 @@ sync_with_progress() {
     cols=$(tput cols 2>/dev/null) || cols=80
     [[ -z "$cols" || "$cols" -lt 40 ]] && cols=80
 
+    # Capture the pipeline's status inline. Two traps here:
+    #
+    # Without `|| rc=$?`, set -e kills the shell AT the pipeline, so a failing
+    # rsync (notably exit 25 from --max-delete) aborts before the trailing
+    # newline is printed and the caller sees a half-drawn progress bar with no
+    # message.
+    #
+    # And `|| true` followed by ${PIPESTATUS[0]} does NOT work: `true` becomes
+    # the last command, so PIPESTATUS reads 0 and the failure is swallowed.
+    # pipefail already makes the pipeline's own status rsync's exit code, so
+    # read that and skip PIPESTATUS entirely.
+    rc=0
     run_rsync -azh --info=progress2 "$@" \
-        | stdbuf -o0 awk -v RS='\r' -v w=$((cols - 1)) '{ printf "%.*s\r", w, $0; fflush() }'
-    rc=${PIPESTATUS[0]}
+        | stdbuf -o0 awk -v RS='\r' -v w=$((cols - 1)) '{ printf "%.*s\r", w, $0; fflush() }' \
+        || rc=$?
     printf '\n'
     return "$rc"
 }
@@ -1982,17 +2009,20 @@ mode_initialize() {
             log_info "⚠️  No gamelist.xml on NAS; scrape will fail if the local copy is missing"
         fi
     else
-        # Abort via the EXIT trap's unmount (line ~2220), the same way the
-        # rest of the script aborts.
+        # Abort via the EXIT trap's unmount, the same way the rest of the
+        # script aborts.
         preview_deletions "$nas_rom_dir/" "$local_rom_dir" || exit 1
 
         # --max-delete=0 is the real guard: rsync refuses to delete anything and
         # exits 25. preview_deletions above only supplies the readable message.
         # Enforcing in rsync rather than by parsing its output means a format
         # change, an older rsync or a failed preview cannot open the gate.
+        # -1 rather than 0: rsync's own man page warns that a client older
+        # than 3.0.0 treats --max-delete=0 as UNLIMITED, which is the exact
+        # inverse of the intent. -1 means "no deletions" on every version.
         local -a delete_args=(--delete)
         if [[ "$FORCE_DELETE" != true ]]; then
-            delete_args+=(--max-delete=0)
+            delete_args+=(--max-delete=-1)
         fi
 
         # Opt-in recovery net. --backup catches two different things: files
@@ -2007,7 +2037,11 @@ mode_initialize() {
         if [[ "$BACKUP_DELETIONS" == true ]]; then
             backup_root="$(dirname "$local_rom_dir")/.rsync-backups/${console}-$(date '+%Y%m%d-%H%M%S')"
             delete_args+=(--backup "--backup-dir=$backup_root")
-            log_info "🗃️  Backing up replaced and deleted files to: $backup_root"
+            if [[ "$DRY_RUN" == true ]]; then
+                log_info "🗃️  Would back up replaced and deleted files to: $backup_root"
+            else
+                log_info "🗃️  Backing up replaced and deleted files to: $backup_root"
+            fi
         fi
 
         log_info "🔄 Syncing ROMs from NAS (with --delete)..."
