@@ -18,6 +18,8 @@ VERBOSE=false
 QUIET=false
 DRY_RUN=false
 NO_SYNC=false
+FORCE_DELETE=false
+BACKUP_DELETIONS=false
 EXTENSION=""
 NAS_MOUNT="$HOME/mnt/Games"
 NAS_USER_RO="lolguest"
@@ -95,7 +97,7 @@ OPERATION MODES (choose one):
                        - Merges gamelists (preserves existing entries)
                        - Moves ROMs from 0merge to main directory
                        - Adds hacks from hacks/0merge, if that dir exists
-                       - Never deletes: additions mode only ever adds
+                       - Never mirrors with --delete (staging cleanup aside)
                        - Syncs back to NAS (removes processed 0merge)
 
     -g, --normalize-genres <CONSOLE|all>
@@ -128,6 +130,18 @@ OTHER OPTIONS:
                        Use when the local copy is already current and you only
                        want to redo the scrape; the sync is slow even with
                        nothing to transfer because --delete stats every file.
+    --force-delete     Allow --initialize to delete destination files that are
+                       absent from the NAS. Without it the run lists them and
+                       aborts, and the sync additionally carries --max-delete=0
+                       so rsync refuses deletions even if that listing fails.
+                       Only affects --initialize. With --dry-run the listing is
+                       printed and the run continues.
+    --backup-deletions Move files --initialize would delete or overwrite into a
+                       timestamped directory beside the ROM tree instead of
+                       losing them. Off by default. Most useful together with
+                       --force-delete, which is the only way deletions actually
+                       happen; on its own it still captures OVERWRITES, which
+                       neither the listing nor --max-delete covers.
     -e, --extension    Add file extension filter to Skyscraper commands
                        Example: -e "*.wua" for Wii U archives
     --overrides-file   Path to genre overrides TSV file
@@ -242,6 +256,106 @@ run_rsync() {
     else
         rsync "$@"
     fi
+}
+
+# List what a --delete sync would remove from the destination.
+#
+# ADVISORY ONLY. The actual enforcement is --max-delete=0 on the real sync (see
+# mode_initialize): rsync itself refuses to delete anything and exits 25. That
+# is what makes this fail closed. Parsing rsync's output to decide whether to
+# proceed would fail open on a format change, an older rsync, or a transient
+# CIFS error during the preview pass, and an empty list from a broken preview
+# is indistinguishable from an empty list from a clean tree.
+#
+# So this function exists to give a readable message and a file list instead of
+# a bare "code 25", not to be the thing standing between you and data loss.
+#
+# Scope: --initialize only, the one remaining --delete in this script. The
+# 2026-09-09 loss of curated hacks came from --additions and was fixed
+# separately by removing --delete from that path; this does not cover it.
+#
+# Plain rsync rather than run_rsync: already a dry run, and it must still
+# report under --dry-run.
+#
+# stderr rather than log_error, because log_error ends in `exit 1` and would
+# quit before printing the list or consulting --force-delete. (The NAS is
+# unmounted either way by the EXIT trap.)
+#
+# Returns 0 to proceed, 1 to abort. set -e does not apply inside a function
+# called as an `if` condition, so every path returns explicitly.
+preview_deletions() {
+    local src="$1" dst="$2"
+    local -a doomed=()
+    local out rc=0 count dirs files i listing
+
+    [[ -d "$dst" ]] || return 0
+
+    log_info "🔎 Checking what --delete would remove (second stat pass, slow over CIFS)..."
+
+    # Capture the status: inside a process substitution it is unobservable and
+    # mapfile would report success over a failed rsync.
+    # -8 keeps non-ASCII names readable rather than escaped as \#012.
+    out=$(rsync -an -8 --delete --itemize-changes "$src" "$dst" 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        {
+            printf 'Could not preview deletions: rsync exited %d\n' "$rc"
+            printf 'Continuing, because --max-delete=0 will refuse any deletion anyway,\n'
+            printf 'but you will get rsync error 25 rather than a file list.\n'
+            printf '%s\n' "$out" | tail -5
+        } >&2
+        return 0
+    fi
+
+    # Exactly three spaces: rsync pads the flag field to that width, and
+    # trimming greedily would eat leading spaces belonging to the filename.
+    mapfile -t doomed < <(printf '%s\n' "$out" | sed -n 's/^\*deleting   //p')
+    count=${#doomed[@]}
+    (( count > 0 )) || return 0
+
+    # rsync lists a doomed directory and everything beneath it, so the raw
+    # count is entries. Calling that "files" over-reports a pruned directory by
+    # its whole subtree.
+    dirs=0
+    for (( i = 0; i < count; i++ )); do
+        [[ "${doomed[i]}" == */ ]] && (( dirs++ ))
+    done
+    files=$(( count - dirs ))
+
+    # The 20-line cap keeps the terminal readable; the full list goes to a file
+    # because 20 of 97 names is not enough to judge by.
+    listing=$(mktemp -t esde-pending-deletions-XXXXXX) || listing=""
+    [[ -n "$listing" ]] && printf '%s\n' "${doomed[@]}" > "$listing"
+
+    {
+        printf 'WARNING: this sync would DELETE %d file(s) and %d director(ies) from %s\n' \
+            "$files" "$dirs" "$dst"
+        printf 'They exist at the destination but not at the source, so rsync\n'
+        printf -- '--delete treats them as extraneous:\n'
+        for (( i = 0; i < count && i < 20; i++ )); do
+            printf '      %s\n' "${doomed[i]}"
+        done
+        if (( count > 20 )); then
+            printf '      ... and %d more entries\n' "$(( count - 20 ))"
+        fi
+        [[ -n "$listing" ]] && printf 'Full list: %s\n' "$listing"
+    } >&2
+
+    # Under --dry-run the point is to SHOW what would happen, so do not abort.
+    if [[ "$DRY_RUN" == true ]]; then
+        printf -- '--dry-run: reporting only\n' >&2
+        return 0
+    fi
+
+    if [[ "$FORCE_DELETE" == true ]]; then
+        printf -- '--force-delete given: proceeding with the deletions\n' >&2
+        return 0
+    fi
+
+    {
+        printf 'Refusing to continue. Re-run with --force-delete if these\n'
+        printf 'deletions are intended, or fix the source first.\n'
+    } >&2
+    return 1
 }
 
 # rsync that always reports transfer progress.
@@ -1868,9 +1982,40 @@ mode_initialize() {
             log_info "⚠️  No gamelist.xml on NAS; scrape will fail if the local copy is missing"
         fi
     else
+        # Abort via the EXIT trap's unmount (line ~2220), the same way the
+        # rest of the script aborts.
+        preview_deletions "$nas_rom_dir/" "$local_rom_dir" || exit 1
+
+        # --max-delete=0 is the real guard: rsync refuses to delete anything and
+        # exits 25. preview_deletions above only supplies the readable message.
+        # Enforcing in rsync rather than by parsing its output means a format
+        # change, an older rsync or a failed preview cannot open the gate.
+        local -a delete_args=(--delete)
+        if [[ "$FORCE_DELETE" != true ]]; then
+            delete_args+=(--max-delete=0)
+        fi
+
+        # Opt-in recovery net. --backup catches two different things: files
+        # --delete would remove, and files the NAS would OVERWRITE with a
+        # different copy. The overwrite case is the one nothing else here
+        # guards, because rsync replaces a differing file silently and it never
+        # appears in the deletion listing.
+        #
+        # The backup dir is deliberately OUTSIDE the ROM tree. Inside it, the
+        # next --delete run would treat the backups themselves as extraneous.
+        local backup_root=""
+        if [[ "$BACKUP_DELETIONS" == true ]]; then
+            backup_root="$(dirname "$local_rom_dir")/.rsync-backups/${console}-$(date '+%Y%m%d-%H%M%S')"
+            delete_args+=(--backup "--backup-dir=$backup_root")
+            log_info "🗃️  Backing up replaced and deleted files to: $backup_root"
+        fi
+
         log_info "🔄 Syncing ROMs from NAS (with --delete)..."
-        sync_with_progress "$nas_rom_dir/" "$local_rom_dir" --delete
+        sync_with_progress "$nas_rom_dir/" "$local_rom_dir" "${delete_args[@]}"
         log_info "✅ ROM sync completed"
+        if [[ -n "$backup_root" && -d "$backup_root" ]]; then
+            log_info "🗃️  Backed up $(find "$backup_root" -type f | wc -l) file(s) to $backup_root"
+        fi
     fi
     
     # Scrape metadata
@@ -2049,6 +2194,14 @@ main() {
                 ;;
             -n|--dry-run)
                 DRY_RUN=true
+                shift
+                ;;
+            --force-delete)
+                FORCE_DELETE=true
+                shift
+                ;;
+            --backup-deletions)
+                BACKUP_DELETIONS=true
                 shift
                 ;;
             --no-sync)
