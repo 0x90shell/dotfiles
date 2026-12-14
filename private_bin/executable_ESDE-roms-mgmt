@@ -94,6 +94,8 @@ OPERATION MODES (choose one):
                        - Scrapes metadata for new ROMs only
                        - Merges gamelists (preserves existing entries)
                        - Moves ROMs from 0merge to main directory
+                       - Adds hacks from hacks/0merge, if that dir exists
+                       - Never deletes: additions mode only ever adds
                        - Syncs back to NAS (removes processed 0merge)
 
     -g, --normalize-genres <CONSOLE|all>
@@ -136,6 +138,7 @@ DIRECTORY STRUCTURE:
     NAS (Remote):      ~/mnt/Games/Roms/<CONSOLE>/
                        ~/mnt/Games/Roms/<CONSOLE>/0merge/    (for additions mode)
                        ~/mnt/Games/Roms/<CONSOLE>/hacks/     (optional)
+                       ~/mnt/Games/Roms/<CONSOLE>/hacks/0merge/  (hack additions)
     
     Local:             ~/ROMs/<CONSOLE>/
     ES-DE Gamelists:   ~/ES-DE/gamelists/<CONSOLE>/
@@ -1936,16 +1939,24 @@ mode_additions() {
         log_info "⚠️ 0merge not empty - inspect manually: $local_merge_dir"
     fi
     
-    # Handle hacks folder if present
-    if [[ -d "$nas_rom_dir/hacks" ]]; then
-        log_info "🎯 Syncing hacks directory..."
+    # Add hacks from hacks/0merge only.
+    #
+    # This used to mirror the whole NAS hacks tree with --delete, which makes
+    # the NAS authoritative and silently destroys anything curated locally that
+    # the NAS has not seen yet. On 2026-09-09 that removed 97 renamed hacks from
+    # glamdring before the run was killed. Additions mode must only ever ADD, so
+    # the source is a staging dir now and --delete is gone. A full mirror is
+    # still available deliberately through --initialize.
+    if [[ -d "$nas_rom_dir/hacks/0merge" ]]; then
+        log_info "🎯 Adding hacks from hacks/0merge..."
         local hacks_dir="$local_rom_dir/hacks"
-        sync_with_progress "$nas_rom_dir/hacks/" "$hacks_dir/" --delete
+        mkdir -p "$hacks_dir"
+        sync_with_progress "$nas_rom_dir/hacks/0merge/" "$hacks_dir/"
         # Remove any gamelist from hacks directory
         run_rm -f "$hacks_dir/gamelist.xml"
-        log_info "✅ Hacks synced"
+        log_info "✅ Hacks additions synced"
     else
-        log_verbose "• No hacks directory found"
+        log_verbose "• No hacks/0merge directory - hacks left untouched"
     fi
     
     # Remount NAS as read-write for cleanup
